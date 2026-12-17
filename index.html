@@ -595,9 +595,7 @@ function hourlyChartInit() {
       borderColor: "rgba(0,0,255,0.5)",
       segment: {
         backgroundColor: function(ctx) {
-          const now = new Date();
-          const isCurrent = ctx.p0.raw.dt < now && ctx.p1.raw.dt > now;
-          const transp = isCurrent ? 0.4 : 0.15;
+          const transp = 0.15;  // same shade everywhere; the NOW line already marks the current slot
           if (checkMinPrice(ctx.p0.parsed.y, ctx.chart.min))
             return "rgba(0,204,0," + transp + ")";
           return "rgba(0,0,255," + transp + ")";
@@ -667,6 +665,7 @@ function hourlyChartInit() {
     plugins: {
       legend: false,
       tooltip: {
+        backgroundColor: 'rgba(0,0,0,0.45)',  // see-through so the chart stays readable behind it
         titleFont: fontSize, bodyFont: { family: 'monospace', size: 9 },
         filter: function(item) { return !item.raw.phantom; },
         callbacks: {
@@ -684,6 +683,8 @@ function hourlyChartInit() {
     events: ['click', 'touchstart', 'touchmove', 'touchend'],
     onClick: (e) => {
       hourlyChart.options.plugins.tooltip.enabled = true;
+      hourlyChart.tipShown = true;   // hides the dishwasher label while the tooltip is up
+      armTooltipHide();
       if (e.native.detail === 2) {
         hourlyChart.options.zoomed = !hourlyChart.options.zoomed;
         setScale(hourlyChart);
@@ -696,6 +697,8 @@ function hourlyChartInit() {
     id: 'swipeHandler',
     beforeEvent(chart, args, opts) {
       const e = args.event.native;
+      // Moving a finger over the chart moves the tooltip: keep it up while it's being used
+      if (chart.tipShown && (e.type === 'touchstart' || e.type === 'touchmove')) armTooltipHide();
       if      (e.type === 'touchstart') { opts.startX = args.event.x; opts.startY = args.event.y; }
       else if (e.type === 'touchmove')  { opts.endX   = args.event.x; opts.endY   = args.event.y; }
       else if (e.type === 'touchend')   {
@@ -712,6 +715,17 @@ function hourlyChartInit() {
   }];
 
   hourlyChart = new Chart("hourlyChart", { type:"line", data:hData, options:hOpt, plugins:swipePlugin });
+}
+
+// Hide the tooltip 5 s after the last tap or finger move on the chart
+function armTooltipHide() {
+  clearTimeout(hourlyChart.tooltipTimer);
+  hourlyChart.tooltipTimer = setTimeout(() => {
+    hourlyChart.options.plugins.tooltip.enabled = false;
+    hourlyChart.tipShown = false;
+    hourlyChart.tooltip.setActiveElements([], { x: 0, y: 0 });
+    hourlyChart.update('none');
+  }, 5000);
 }
 
 function showHourlyPrices(resp) {
@@ -736,11 +750,7 @@ function showHourlyPrices(resp) {
 
   hourlyChart.data.datasets[0].data = resp.hours;
 
-  // Current 15-min slot box
   const now = new Date();
-  const slotStart = new Date(now); 
-  slotStart.setMinutes(Math.floor(now.getMinutes()/15)*15, 0, 0);
-  const slotEnd = new Date(slotStart); slotEnd.setMinutes(slotStart.getMinutes()+15);
 
   const annots = {
     nowLine: {
@@ -748,18 +758,13 @@ function showHourlyPrices(resp) {
       borderColor:'rgba(255,100,0,0.8)', borderWidth:4, drawTime:'afterDraw',
       value: now,
       label:{ rotation:90, display:true, position:"start", content:"NOW" }
-    },
-    curSlot: {
-      type:'box', borderColor:'rgba(0,0,0,0.3)', backgroundColor:'rgba(0,0,0,0.1)',
-      borderWidth:1, drawTime:'afterDraw',
-      xMin: slotStart, xMax: slotEnd,
-      yMin: function(ctx){ return ctx.chart.scales.y.min; },
-      yMax: function(ctx){ return ctx.chart.scales.y.max; },
     }
   };
 
   if (resp.hasTomorrow) {
     annots.tomorrow = createLabelAnnot(resp.hours[resp.todayCount].dt, 'TOMORROW');
+    const tips = planOvernight(resp.hours, resp.curdate, now);
+    Object.assign(annots, overnightAnnots(tips.filter(t => t.app.show)));
   }
 
   if (!resp.cur) {
@@ -774,7 +779,92 @@ function showHourlyPrices(resp) {
   }
 
   hourlyChart.options.plugins.tooltip.enabled = false;
+  hourlyChart.tipShown = false;
   hourlyChart.update();
+}
+
+// ─── Overnight appliance tips ─────────────────────────────────────────────────
+// Delay timers are set in whole hours from the moment you press start (now).
+// Both runs must fit inside 22:00 tonight → 06:00 tomorrow and must not overlap.
+// The washing machine should finish as close to 06:00 as possible; the dishwasher takes the cheapest free slot.
+const OVERNIGHT = { fromHour: 22, toHour: 6 };
+const APPLIANCES = [
+  { key: 'dish',  name: 'Dishwasher',      icon: '🍽', hours: 1, color: 'rgba(95,145,145,1)', show: true },
+  { key: 'wash',  name: 'Washing machine', icon: '🧺', hours: 2, color: 'rgba(135,115,165,1)', show: false },  // not drawn, but still keeps the dishwasher out of its slot
+];
+const HOUR_MS = 3600000;
+
+// Time-weighted average price over [start, end) using the 15-min entries.
+function avgPriceOver(entries, start, end) {
+  let sum = 0, covered = 0;
+  for (const e of entries) {
+    if (e.phantom) continue;
+    const a = Math.max(+e.dt, start), b = Math.min(+e.dtEnd, end);
+    if (b > a) { sum += e.price * (b - a); covered += b - a; }
+  }
+  return covered >= end - start - 1000 ? sum / covered : null;  // null if prices missing
+}
+
+function planOvernight(entries, tomorrowStart, now) {
+  const winStart = new Date(tomorrowStart); winStart.setDate(winStart.getDate() - 1); winStart.setHours(OVERNIGHT.fromHour, 0, 0, 0);
+  const winEnd   = new Date(tomorrowStart); winEnd.setHours(OVERNIGHT.toHour, 0, 0, 0);
+  const base = new Date(now); base.setSeconds(0, 0);
+  const kMin = Math.max(0, Math.ceil((winStart - base) / HOUR_MS));
+
+  // All possible delays per appliance, with their average price
+  const options = APPLIANCES.map(app => {
+    const list = [];
+    for (let k = kMin; +base + k * HOUR_MS + app.hours * HOUR_MS <= +winEnd; k++) {
+      const start = +base + k * HOUR_MS, end = start + app.hours * HOUR_MS;
+      const avg = avgPriceOver(entries, start, end);
+      const at = entries.find(e => !e.phantom && +e.dt <= start && start < +e.dtEnd);
+      if (avg !== null) list.push({ app, delay: k, start, end, avg, cost: avg * app.hours, y: at ? at.price : avg });
+    }
+    return list;
+  });
+
+  // Washing machine: finish as close to 06:00 as possible (latest start that still ends by then).
+  // Dishwasher: cheapest slot that doesn't overlap the washing machine.
+  const [dish, wash] = options;
+  const w = wash.length ? wash[wash.length - 1] : null;
+  const freeDish = dish.filter(d => !w || d.end <= w.start || d.start >= w.end);
+  const d = freeDish.reduce((m, o) => (!m || o.avg < m.avg - 1e-9 ? o : m), null);
+  return [d, w].filter(Boolean);
+}
+
+function overnightAnnots(picks) {
+  const annots = {};
+  picks = [...picks].sort((a, b) => a.start - b.start);
+  picks.forEach((p, i) => {
+    // Lift the second label when the runs sit close together so the tags don't overlap
+    const lift = (i > 0 && p.start - picks[i - 1].start < 3 * HOUR_MS) ? 26 : 0;
+    const c = p.app.color, faint = c.replace(',1)', ',0.1)');
+    annots['run_' + p.app.key] = {
+      type: 'box', drawTime: 'beforeDatasetsDraw',
+      xMin: p.start, xMax: p.end,
+      yMin: ctx => ctx.chart.scales.y.min, yMax: ctx => ctx.chart.scales.y.max,
+      backgroundColor: faint, borderWidth: 0,
+    };
+    annots['pt_' + p.app.key] = {
+      type: 'point', drawTime: 'afterDatasetsDraw'  /* below the tooltip */,
+      xValue: p.start, yValue: p.y,
+      radius: 5, backgroundColor: c, borderColor: 'white', borderWidth: 2,
+    };
+    annots['lbl_' + p.app.key] = {
+      type: 'label', drawTime: 'afterDatasetsDraw',
+      display: ctx => !ctx.chart.tipShown,
+      xValue: p.start, yValue: p.y, yAdjust: 22 + lift,  // label sits below the dot
+      content: [p.app.icon + ' +' + p.delay + 'h'],
+      font: ctx => ({ size: Math.max(11, Math.round(ctx.chart.width / 50)), weight: 'bold' }),
+      color: 'white', backgroundColor: c, borderRadius: 6, padding: { x: 6, y: 3 },
+      callout: { display: lift > 0, borderColor: c, borderWidth: 1, margin: 2 },
+    };
+  });
+  if (picks.length) {
+    print('Overnight tips: ' + picks.map(p =>
+      `${p.app.name} +${p.delay}h → ${strDate(p.start, 'HH:mm')}–${strDate(p.end, 'HH:mm')} avg ${p.avg.toFixed(1)} öre`).join(' | '));
+  }
+  return annots;
 }
 
 // ─── Daily Chart ──────────────────────────────────────────────────────────────
