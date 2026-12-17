@@ -636,7 +636,16 @@ function hourlyChartInit() {
         type: 'time',
         time: { unit: 'hour', tooltipFormat: "dd MMM yy HH:mm", displayFormats: { hour: 'HH:mm' } },
         grid: { drawTicks: false },
+        // Build one tick per real hour ourselves. Chart.js thins time ticks to a fixed 2 h step on narrow
+        // screens, which after a DST shift lands on odd local hours that the label callback hides.
+        afterBuildTicks: function(scale) {
+          const ticks = [];
+          for (let t = Math.ceil(scale.min / 3600000) * 3600000; t <= scale.max; t += 3600000)
+            ticks.push({ value: t });
+          scale.ticks = ticks;
+        },
         ticks: {
+          source: 'labels',  // 'auto' would re-thin the ticks after afterBuildTicks
           autoSkip: false,
           font: function(ctx) {
             let fnt = fontSize(ctx);
