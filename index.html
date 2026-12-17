@@ -265,6 +265,13 @@ function strDate(date, fmt) {
   return moment(d).format(fmt);
 }
 
+// True for the second occurrence of a local hour (autumn DST change, 25-hour day)
+function isRepeatedHour(ms) {
+  const prev = new Date(ms - 3600000);
+  return prev.getHours() === new Date(ms).getHours() &&
+         prev.getTimezoneOffset() !== new Date(ms).getTimezoneOffset();
+}
+
 function hourRange(dt, dataFormat) {
   dataFormat = dataFormat || "";
   if (dataFormat === "" && new Date().setHours(0,0,0,0) < new Date(dt).setHours(0,0,0,0))
@@ -273,7 +280,8 @@ function hourRange(dt, dataFormat) {
   let m = Math.floor(d.getMinutes() / 15) * 15;
   let start = new Date(d); start.setMinutes(m, 0, 0);
   let end   = new Date(start); end.setMinutes(m + 15);
-  return strDate(start, dataFormat + "HH:mm-") + strDate(end, "HH:mm");
+  return strDate(start, dataFormat + "HH:mm-") + strDate(end, "HH:mm") +
+         (isRepeatedHour(+start) ? " (2nd)" : "");
 }
 
 function fontSize(ctx)   { return { size: Math.round(ctx.chart.width / 52) }; }
@@ -615,11 +623,12 @@ function hourlyChartInit() {
             if (new Date(ctx.tick.value).getHours() === 0) fnt.weight = 'bolder';
             return fnt;
           },
-          callback: function(value) {
-            let dt = new Date(this.getLabelForValue(value));
+          callback: function(value, index, ticks) {
+            // Use the tick's real timestamp (not the formatted label) so DST repeats are detectable
+            let dt = new Date(ticks[index].value);
             if (dt.getHours() === 0)       return strDate(dt, "DD MMM");
             if (dt.getHours() % 2 === 1)   return "";
-            return strDate(dt, "HH:mm");
+            return strDate(dt, "HH:mm") + (isRepeatedHour(+dt) ? " (2nd)" : "");
           }
         }
       }
