@@ -388,7 +388,8 @@ function buildResp(currentEntries, nextEntries, prevEntries, isToday, isOnTmr) {
   const midnight = new Date(lastEntry.dtEnd);
   midnight.setHours(0, 0, 0, 0);
   if (+midnight > +lastEntry.dt) {
-    chartEntries = [...chartEntries, { dt: midnight, dtEnd: midnight, spot: null, price: null }];
+    // Repeat the last price at midnight so the final 15-min step is drawn; flagged so stats/tooltips skip it
+    chartEntries = [...chartEntries, { dt: midnight, dtEnd: midnight, spot: lastEntry.spot, price: lastEntry.price, phantom: true }];
   }
   // For all other views use just the selected day
   let statEntries;
@@ -399,6 +400,7 @@ function buildResp(currentEntries, nextEntries, prevEntries, isToday, isOnTmr) {
   } else {
     statEntries = currentEntries;
   }
+  statEntries = statEntries.filter(e => !e.phantom);
   const statPrices = statEntries.map(e => e.price).filter(p => p !== null);
   const minIdx = statEntries.findIndex(e => e.price === Math.min(...statPrices));
   const maxIdx = statEntries.findIndex(e => e.price === Math.max(...statPrices));
@@ -666,6 +668,7 @@ function hourlyChartInit() {
       legend: false,
       tooltip: {
         titleFont: fontSize, bodyFont: { family: 'monospace', size: 9 },
+        filter: function(item) { return !item.raw.phantom; },
         callbacks: {
           title:      function(ctx) { return hourRange(ctx[0].raw.dt, "DD MMM'YY "); },
           afterTitle: function(ctx) {
